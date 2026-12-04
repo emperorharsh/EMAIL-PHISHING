@@ -1,0 +1,10 @@
+pandas
+numpy
+scikit-learn
+streamlit
+nltk
+beautifulsoup4
+requests
+joblib
+deep-translator
+langdetect
