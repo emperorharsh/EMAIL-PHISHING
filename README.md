@@ -121,5 +121,5 @@ Contributions are welcome! If you'd like to improve the system or add new featur
 
 ## 🌐 Connect with Me
 
-- 📧 [Email](mailto:gauravghandat12@gmail.com)
-- 💼 [LinkedIn](www.linkedin.com/in/gaurav-ghandat-68a5a22b4)
+- 📧 [Email](mailto:emperorharsh999@gmail.com)
+- 💼 [LinkedIn](https://www.linkedin.com/in/harsh-sharma-6075b8453)
