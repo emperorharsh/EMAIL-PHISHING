@@ -1,3 +1,7 @@
+import os
+import sqlite3
+from contextlib import contextmanager
+from datetime import datetime, timedelta
 import pandas as pd
 import numpy as np
 import re
@@ -15,6 +19,9 @@ from deep_translator import GoogleTranslator, MyMemoryTranslator
 from langdetect import DetectorFactory, LangDetectException, detect
 
 DetectorFactory.seed = 0
+
+DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "scan_history.db")
+RETENTION_DAYS = 7
 
 LANGUAGE_NAMES = {
     "af": "Afrikaans", "ar": "Arabic", "bg": "Bulgarian", "bn": "Bengali",
@@ -784,19 +791,187 @@ def clear_bulk_scan():
     st.session_state["last_bulk_results"] = None
 
 
+# ----------------------------------------------------------------------------------
+# SQLite persistence layer (7-day / 1-week rolling history retention)
+# ----------------------------------------------------------------------------------
+@contextmanager
+def _get_db_conn(db_path=DB_PATH):
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def _prune_old_records(conn, days=RETENTION_DAYS, now=None):
+    ref_time = now if now is not None else datetime.now()
+    cutoff = (ref_time - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
+    conn.execute("DELETE FROM email_scans WHERE scanned_at < ?", (cutoff,))
+    conn.execute("DELETE FROM csv_scans WHERE scanned_at < ?", (cutoff,))
+
+
+def init_db(db_path=DB_PATH, now=None):
+    """Initialize SQLite tables and enforce 7-day history retention."""
+    with _get_db_conn(db_path) as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS email_scans (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                scanned_at TEXT NOT NULL,
+                scan_source TEXT NOT NULL,
+                source_language TEXT,
+                email_snippet TEXT,
+                translated_snippet TEXT,
+                phishing_verdict TEXT,
+                fraud_risk_score REAL,
+                fraud_risk_level TEXT,
+                url_signal_score REAL
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS csv_scans (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                scanned_at TEXT NOT NULL,
+                filename TEXT NOT NULL,
+                email_column TEXT,
+                total_emails INTEGER NOT NULL,
+                phishing_count INTEGER NOT NULL,
+                safe_count INTEGER NOT NULL,
+                high_fraud_count INTEGER NOT NULL,
+                languages TEXT
+            )
+        """)
+        _prune_old_records(conn, days=RETENTION_DAYS, now=now)
+        conn.commit()
+
+
+def prune_old_history(db_path=DB_PATH, days=RETENTION_DAYS, now=None):
+    """Delete scan records older than `days` (default 7 days / 1 week)."""
+    with _get_db_conn(db_path) as conn:
+        _prune_old_records(conn, days=days, now=now)
+        conn.commit()
+
+
+def save_email_scans(records, db_path=DB_PATH, now=None):
+    """Persist one or more scanned email records and prune records older than 7 days."""
+    if not records:
+        return
+    default_ts = (now if now is not None else datetime.now()).strftime("%Y-%m-%d %H:%M:%S")
+    rows = [
+        (
+            rec.get("scanned_at", default_ts),
+            rec.get("scan_source", "Single Email"),
+            rec.get("source_language", "Unknown"),
+            rec.get("email_snippet", ""),
+            rec.get("translated_snippet", ""),
+            rec.get("phishing_verdict", "Unknown"),
+            rec.get("fraud_risk_score", 0.0),
+            rec.get("fraud_risk_level", "None"),
+            rec.get("url_signal_score"),
+        )
+        for rec in records
+    ]
+    with _get_db_conn(db_path) as conn:
+        conn.executemany(
+            """
+            INSERT INTO email_scans (
+                scanned_at, scan_source, source_language, email_snippet,
+                translated_snippet, phishing_verdict, fraud_risk_score,
+                fraud_risk_level, url_signal_score
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            rows,
+        )
+        _prune_old_records(conn, days=RETENTION_DAYS, now=now)
+        conn.commit()
+
+
+def save_csv_scan(record, db_path=DB_PATH, now=None):
+    """Persist a bulk CSV scan summary and prune records older than 7 days."""
+    default_ts = (now if now is not None else datetime.now()).strftime("%Y-%m-%d %H:%M:%S")
+    with _get_db_conn(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO csv_scans (
+                scanned_at, filename, email_column, total_emails,
+                phishing_count, safe_count, high_fraud_count, languages
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                record.get("scanned_at", default_ts),
+                record.get("filename", "uploaded.csv"),
+                record.get("email_column", ""),
+                int(record.get("total_emails", 0)),
+                int(record.get("phishing_count", 0)),
+                int(record.get("safe_count", 0)),
+                int(record.get("high_fraud_count", 0)),
+                record.get("languages", ""),
+            ),
+        )
+        _prune_old_records(conn, days=RETENTION_DAYS, now=now)
+        conn.commit()
+
+
+def load_email_history(db_path=DB_PATH, now=None):
+    """Load all email scan records from the past 7 days (newest first)."""
+    with _get_db_conn(db_path) as conn:
+        _prune_old_records(conn, days=RETENTION_DAYS, now=now)
+        conn.commit()
+        return pd.read_sql_query(
+            """
+            SELECT scanned_at, scan_source, source_language, email_snippet,
+                   translated_snippet, phishing_verdict, fraud_risk_score,
+                   fraud_risk_level, url_signal_score
+            FROM email_scans
+            ORDER BY scanned_at DESC, id DESC
+            """,
+            conn,
+        )
+
+
+def load_csv_history(db_path=DB_PATH, now=None):
+    """Load all CSV file scan summaries from the past 7 days (newest first)."""
+    with _get_db_conn(db_path) as conn:
+        _prune_old_records(conn, days=RETENTION_DAYS, now=now)
+        conn.commit()
+        return pd.read_sql_query(
+            """
+            SELECT scanned_at, filename, email_column, total_emails,
+                   phishing_count, safe_count, high_fraud_count, languages
+            FROM csv_scans
+            ORDER BY scanned_at DESC, id DESC
+            """,
+            conn,
+        )
+
+
+def clear_all_history(db_path=DB_PATH):
+    """Delete all stored scan history from the SQLite database."""
+    with _get_db_conn(db_path) as conn:
+        conn.execute("DELETE FROM email_scans")
+        conn.execute("DELETE FROM csv_scans")
+        conn.commit()
+
+
 def main():
     st.set_page_config(page_title="Phishing Detection // SOC Console", page_icon="🛡️", layout="wide")
     inject_css()
+    init_db()
 
     # ---- Terminal-style header banner ----
     st.markdown("""
     <div class="term-banner">
         <div class="term-title">🛡️ AI-POWERED PHISHING & FRAUD DETECTION SYSTEM<span class="blink-cursor"></span></div>
-        <div class="term-sub">root@soc-console:~$ email_threat_analysis --module=nlp+url-heuristics+multilingual</div>
+        <div class="term-sub">root@soc-console:~$ email_threat_analysis --module=nlp+url-heuristics+multilingual+sqlite</div>
         <div class="status-row">
             <span class="pill">● ENGINE: NAIVE-BAYES</span>
             <span class="pill">● FEATURES: NLP + URL</span>
             <span class="pill">● LANGUAGES: ALL (AUTO-TRANSLATE → EN)</span>
+            <span class="pill">● DB: SQLITE (7-DAY RETENTION)</span>
             <span class="pill warn">● MODE: LIVE ANALYSIS</span>
         </div>
     </div>
@@ -822,8 +997,6 @@ def main():
         """, unsafe_allow_html=True)
 
     # ---- Session state initialization ----
-    if "scan_history" not in st.session_state:
-        st.session_state.scan_history = []
     if "last_scan_result" not in st.session_state:
         st.session_state.last_scan_result = None
     if "last_bulk_results" not in st.session_state:
@@ -880,16 +1053,18 @@ def main():
                     "url_feat": url_feat,
                 }
 
-                # --- Log to history ---
-                st.session_state.scan_history.append({
-                    "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+                # --- Log to SQLite database (7-day retention) ---
+                save_email_scans([{
+                    "scanned_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    "scan_source": "Single Email",
                     "source_language": translation["source_lang_name"],
                     "email_snippet": (email_input[:80] + "...") if len(email_input) > 80 else email_input,
+                    "translated_snippet": (analysis_text[:80] + "...") if len(analysis_text) > 80 else analysis_text,
                     "phishing_verdict": phishing_result,
                     "fraud_risk_score": fraud_result["score"],
                     "fraud_risk_level": fraud_result["risk_level"],
                     "url_signal_score": round(url_feat, 1),
-                })
+                }])
             else:
                 st.session_state.last_scan_result = None
                 st.markdown("""
@@ -1044,7 +1219,41 @@ def main():
                         progress_bar.progress((idx + 1) / total_rows, text=f"Scanned {idx + 1}/{total_rows} emails...")
 
                 progress_bar.empty()
-                st.session_state.last_bulk_results = pd.DataFrame(results)
+                results_df = pd.DataFrame(results)
+                st.session_state.last_bulk_results = results_df
+
+                # --- Persist CSV batch summary & scanned email rows to SQLite ---
+                batch_ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                csv_filename = getattr(bulk_file, "name", "uploaded.csv")
+                phish_cnt = int((results_df["phishing_verdict"] == "Phishing").sum()) if not results_df.empty else 0
+                safe_cnt = int((results_df["phishing_verdict"] == "Safe").sum()) if not results_df.empty else 0
+                high_fr_cnt = int((results_df["fraud_risk_level"] == "High").sum()) if not results_df.empty else 0
+                langs = ", ".join(sorted(set(results_df["source_language"].dropna().astype(str)))) if not results_df.empty else ""
+
+                save_csv_scan({
+                    "scanned_at": batch_ts,
+                    "filename": csv_filename,
+                    "email_column": str(selected_bulk_col),
+                    "total_emails": len(results_df),
+                    "phishing_count": phish_cnt,
+                    "safe_count": safe_cnt,
+                    "high_fraud_count": high_fr_cnt,
+                    "languages": langs,
+                })
+                save_email_scans([
+                    {
+                        "scanned_at": batch_ts,
+                        "scan_source": f"CSV: {csv_filename}",
+                        "source_language": r["source_language"],
+                        "email_snippet": r["email_snippet"],
+                        "translated_snippet": r["translated_snippet"],
+                        "phishing_verdict": r["phishing_verdict"],
+                        "fraud_risk_score": r["fraud_risk_score"],
+                        "fraud_risk_level": r["fraud_risk_level"],
+                        "url_signal_score": None,
+                    }
+                    for r in results
+                ])
             elif bulk_file is None:
                 st.markdown('<div class="log-line"><span>[WARN]</span> Please upload a CSV file first.</div>', unsafe_allow_html=True)
 
@@ -1055,32 +1264,62 @@ def main():
             csv_out = results_df.to_csv(index=False).encode('utf-8-sig')
             st.download_button("⬇ DOWNLOAD RESULTS (.csv)", csv_out, "batch_scan_results.csv", "text/csv")
 
-    # ============================ TAB 3: Scan history ============================
+    # ============================ TAB 3: Scan history (SQLite, 7-day retention) ============================
     with tab_history:
-        st.markdown('<div class="sec-label">Session Scan History</div>', unsafe_allow_html=True)
+        st.markdown('<div class="sec-label">Database Scan History (Last 7 Days)</div>', unsafe_allow_html=True)
         st.markdown('<div class="panel">', unsafe_allow_html=True)
-        if st.session_state.scan_history:
-            hist_df = pd.DataFrame(st.session_state.scan_history)
-            st.dataframe(hist_df, width="stretch")
+        st.markdown(
+            '<div class="log-line"><span>[DB]</span> Stored locally in <span>scan_history.db</span>. Records older than <span>7 days (1 week)</span> are automatically removed.</div>',
+            unsafe_allow_html=True,
+        )
 
-            total = len(hist_df)
-            phishing_count = (hist_df["phishing_verdict"] == "Phishing").sum()
-            high_fraud_count = (hist_df["fraud_risk_level"] == "High").sum()
+        hist_df = load_email_history()
+        csv_hist_df = load_csv_history()
+
+        if not hist_df.empty or not csv_hist_df.empty:
+            total_emails = len(hist_df)
+            total_csvs = len(csv_hist_df)
+            phishing_count = int((hist_df["phishing_verdict"] == "Phishing").sum()) if not hist_df.empty else 0
+            high_fraud_count = int((hist_df["fraud_risk_level"] == "High").sum()) if not hist_df.empty else 0
             st.markdown(f"""
             <div class="metric-row">
-                <div class="metric-card"><div class="m-label">Total Scans</div><div class="m-value">{total}</div></div>
+                <div class="metric-card"><div class="m-label">Emails (7 Days)</div><div class="m-value">{total_emails}</div></div>
+                <div class="metric-card"><div class="m-label">CSV Files (7 Days)</div><div class="m-value">{total_csvs}</div></div>
                 <div class="metric-card"><div class="m-label">Phishing Flags</div><div class="m-value">{phishing_count}</div></div>
                 <div class="metric-card"><div class="m-label">High Fraud Risk</div><div class="m-value">{high_fraud_count}</div></div>
             </div>
             """, unsafe_allow_html=True)
 
-            csv_hist = hist_df.to_csv(index=False).encode('utf-8-sig')
-            st.download_button("⬇ EXPORT HISTORY (.csv)", csv_hist, "scan_history.csv", "text/csv")
-            if st.button("🗑 CLEAR HISTORY"):
-                st.session_state.scan_history = []
+            if not csv_hist_df.empty:
+                st.subheader("Uploaded CSV File Scans (Last 7 Days)")
+                st.dataframe(csv_hist_df, width="stretch")
+                csv_files_export = csv_hist_df.to_csv(index=False).encode('utf-8-sig')
+                st.download_button("⬇ EXPORT CSV FILE HISTORY (.csv)", csv_files_export, "csv_scan_history.csv", "text/csv")
+
+            if not hist_df.empty:
+                st.subheader("Scanned Emails History (Last 7 Days)")
+                source_filter = st.radio(
+                    "FILTER BY SOURCE:",
+                    ["All", "Single Email Only", "CSV Emails Only"],
+                    horizontal=True,
+                    key="history_source_filter",
+                )
+                if source_filter == "Single Email Only":
+                    filtered_df = hist_df[hist_df["scan_source"] == "Single Email"]
+                elif source_filter == "CSV Emails Only":
+                    filtered_df = hist_df[hist_df["scan_source"].str.startswith("CSV:", na=False)]
+                else:
+                    filtered_df = hist_df
+
+                st.dataframe(filtered_df, width="stretch")
+                csv_hist = filtered_df.to_csv(index=False).encode('utf-8-sig')
+                st.download_button("⬇ EXPORT EMAIL HISTORY (.csv)", csv_hist, "email_scan_history.csv", "text/csv")
+
+            if st.button("🗑 CLEAR DATABASE HISTORY", key="clear_db_history_btn"):
+                clear_all_history()
                 st.rerun()
         else:
-            st.markdown('<div class="log-line"><span>[INFO]</span> No scans recorded yet this session.</div>', unsafe_allow_html=True)
+            st.markdown('<div class="log-line"><span>[INFO]</span> No scans recorded in the last 7 days.</div>', unsafe_allow_html=True)
         st.markdown('</div>', unsafe_allow_html=True)
 
     # ============================ TAB 4: Model training ============================
